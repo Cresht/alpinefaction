@@ -2,8 +2,9 @@
 
 #include <string>
 
-// FactionFiles preview images for levels, fetched in the background and kept as small bitmaps.
-// The thumbnails are kept as JPEGs in <rf_root>\alpine_cache\map_thumbs.cache (a cache pack, see
+// Preview images for levels, loaded in the background and kept as small bitmaps.
+// A level's own <level name>_thumb.jpg, usually in its packfile, comes first. Other levels use their
+// FactionFiles image, kept as a JPEG in <rf_root>\alpine_cache\map_thumbs.cache (a cache pack, see
 // common/cache_pack.h), so a level is only downloaded once.
 // Main thread only.
 

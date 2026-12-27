@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -16,7 +17,9 @@
 #include <common/utils/string-utils.h>
 #include "map_thumbnails.h"
 #include "faction_files.h"
+#include "multi.h"
 #include "../bmpman/bmpman.h"
+#include "../misc/vpackfile.h"
 #include "../rf/file/file.h"
 #include "../rf/gameseq.h"
 #include "../rf/gr/gr.h"
@@ -37,6 +40,10 @@ namespace
     constexpr int jpeg_quality = 90;
     // Far above any thumbnail; keeps an entry written by another tool within decode_downscaled's int
     constexpr uint32_t max_cached_size = 8 * 1024 * 1024;
+    // The same as a downloaded image may be
+    constexpr int max_packed_size = 8 * 1024 * 1024;
+    // The size of a name in a packfile's directory
+    constexpr size_t max_packed_name = 60;
     // Remote servers name the levels asked for, so the per-level maps stop growing here
     constexpr size_t max_levels = 1024;
     constexpr int max_info_lookups = 2;
@@ -44,6 +51,7 @@ namespace
     struct Job
     {
         std::string level_filename;
+        std::string packed; // the image file shipped with the level; empty = none
         bool from_cache = false;
         unsigned generation = 0;
         std::vector<uint32_t> argb; // empty = no usable image
@@ -67,6 +75,7 @@ namespace
             unavailable,
         };
         State state = State::idle;
+        bool packed = false; // the level ships its own image
         int bm = -1;
         int w = 0;
         int h = 0;
@@ -108,9 +117,9 @@ namespace
         return map.size() < max_levels ? &map[key] : nullptr;
     }
 
-    void decode_downscaled(Job& job, const std::vector<unsigned char>& encoded)
+    void decode_downscaled(Job& job, std::span<const unsigned char> encoded)
     {
-        // The download and cache caps keep the size well within int
+        // The packed, download and cache caps keep the size well within int
         const int encoded_len = static_cast<int>(encoded.size());
         int src_w = 0, src_h = 0, channels = 0;
         if (!stbi_info_from_memory(encoded.data(), encoded_len, &src_w, &src_h, &channels)) {
@@ -189,6 +198,20 @@ namespace
         return name.size() <= 255 && std::ranges::all_of(name, [](char c) {
             return c >= 0x20 && c <= 0x7E && c != '/' && c != '\\' && c != ':';
         });
+    }
+
+    // Empty if the name can't be a packed file's; a remote server may have sent it
+    std::string packed_thumbnail_filename(const std::string& level_filename)
+    {
+        std::string name = level_filename_without_ext(level_filename) + "_thumb.jpg";
+        return name.size() <= max_packed_name && is_cacheable_name(name) ? name : std::string{};
+    }
+
+    bool has_packed_thumbnail(const std::string& level_filename)
+    {
+        const std::string name = packed_thumbnail_filename(level_filename);
+        rf::File file;
+        return !name.empty() && file.find(name.c_str());
     }
 
     // The caller holds g_cache.mutex, or no job has started yet
@@ -390,10 +413,14 @@ namespace
     void run_job(const std::shared_ptr<Job>& job)
     {
         try {
-            if (job->from_cache) {
+            if (!job->packed.empty()) {
+                const auto* bytes = reinterpret_cast<const unsigned char*>(job->packed.data());
+                decode_downscaled(*job, {bytes, job->packed.size()});
+            }
+            if (job->argb.empty() && job->from_cache) {
                 read_cached(*job);
             }
-            // A cached image that can't be read or decoded is downloaded again
+            // A packed or cached image that can't be read or decoded is downloaded instead
             if (job->argb.empty()) {
                 download(*job);
             }
@@ -494,7 +521,7 @@ namespace
         int reads = 0;
         int downloads = 0;
         for (const auto& job : g_jobs) {
-            ++(job->from_cache ? reads : downloads);
+            ++(job->from_cache || !job->packed.empty() ? reads : downloads);
         }
         for (auto it = g_queue.begin(); it != g_queue.end() && (reads < max_reads || downloads < max_downloads);) {
             Thumb& thumb = g_thumbs[*it];
@@ -508,16 +535,25 @@ namespace
                 it = g_queue.erase(it);
                 continue;
             }
-            // Cached levels have their own slots, so they don't wait behind downloads
+            // Packed and cached images have their own slots, so they don't wait behind downloads
             const bool from_cache = g_cached_names.contains(*it);
-            int& running = from_cache ? reads : downloads;
-            if (running >= (from_cache ? max_reads : max_downloads)) {
+            const bool local = thumb.packed || from_cache;
+            int& running = local ? reads : downloads;
+            if (running >= (local ? max_reads : max_downloads)) {
                 ++it;
                 continue;
             }
             ++running;
             auto job = std::make_shared<Job>();
             job->level_filename = *it;
+            if (thumb.packed) {
+                // Read here, as the game's file system belongs to the main thread
+                job->packed = read_game_file(packed_thumbnail_filename(*it).c_str(), max_packed_size)
+                    .value_or(std::string{});
+                if (job->packed.empty()) {
+                    xlog::warn("[MapThumb] failed to read the packed image for {}", *it);
+                }
+            }
             job->from_cache = from_cache;
             job->generation = g_generation;
             it = g_queue.erase(it);
@@ -592,6 +628,7 @@ namespace
             thumb->last_used_frame = rf::frame_count;
             if (thumb->state == Thumb::State::idle) {
                 thumb->state = Thumb::State::queued;
+                thumb->packed = has_packed_thumbnail(key);
                 g_queue.push_back(std::move(key));
             }
         }
@@ -672,9 +709,11 @@ const MapLevelInfo* map_level_info_get(const std::string& level_filename)
     if (!entry) {
         return nullptr;
     }
-    // A thumbnail's download reads the same listing, so only a level whose image comes from the disk cache needs its
-    // own lookup.
-    if (!entry->known && !entry->asked && g_cached_names.contains(key)
+    // A thumbnail's download reads the same listing, so only a level whose image is packed or in the disk cache needs
+    // its own lookup.
+    const auto thumb = g_thumbs.find(key);
+    const bool packed = thumb != g_thumbs.end() && thumb->second.packed;
+    if (!entry->known && !entry->asked && (packed || g_cached_names.contains(key))
         && static_cast<int>(g_info_jobs.size()) < max_info_lookups) {
         auto job = std::make_shared<InfoJob>();
         job->level_filename = key;
